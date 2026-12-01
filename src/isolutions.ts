@@ -2,7 +2,12 @@ import { Boom } from '@hapi/boom'
 import express, { type Request, type Response } from 'express'
 import qrcode from 'qrcode-terminal'
 import MAIN_LOGGER from './Utils/logger'
-import makeWASocket, { type AnyMessageContent, DisconnectReason, useMultiFileAuthState } from './index'
+import makeWASocket, {
+	type AnyMessageContent,
+	DisconnectReason,
+	fetchLatestWaWebVersion,
+	useMultiFileAuthState
+} from './index'
 const app = express()
 const port = 3333
 
@@ -16,10 +21,18 @@ interface StartSockFunction {
 	sendMessageWTyping?: (msg: AnyMessageContent, jid: string) => Promise<void>
 }
 
+const MAX_RECONNECT_DELAY_MS = 5 * 60_000
+let reconnectAttempts = 0
+
 const startSock: StartSockFunction = async () => {
 	const { state, saveCreds } = await useMultiFileAuthState('baileys_auth_info')
+	// WhatsApp retires old web client revisions and rejects the login with <failure>;
+	// fetching the live revision avoids depending on the bundled default.
+	const { version, isLatest, error } = await fetchLatestWaWebVersion()
+	logger.info({ version, isLatest, err: error }, 'using WA Web version')
 
 	const sock = makeWASocket({
+		version,
 		auth: {
 			creds: state.creds,
 			keys: state.keys
@@ -47,9 +60,18 @@ const startSock: StartSockFunction = async () => {
 				qrcode.generate(qr, { small: true })
 			}
 
+			if (connection === 'open') {
+				reconnectAttempts = 0
+			}
+
 			if (connection === 'close') {
-				if ((lastDisconnect?.error as Boom)?.output?.statusCode !== DisconnectReason.loggedOut) {
-					void startSock()
+				const boom = lastDisconnect?.error as Boom | undefined
+				const statusCode = boom?.output?.statusCode
+				if (statusCode !== DisconnectReason.loggedOut) {
+					const delayMs = Math.min(1000 * 2 ** reconnectAttempts, MAX_RECONNECT_DELAY_MS)
+					reconnectAttempts += 1
+					logger.warn({ statusCode, data: boom?.data, delayMs, reconnectAttempts }, 'connection closed, reconnecting')
+					setTimeout(() => void startSock(), delayMs)
 				} else {
 					console.log('Connection closed. You are logged out.')
 				}
