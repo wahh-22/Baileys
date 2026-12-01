@@ -22,13 +22,25 @@ interface StartSockFunction {
 }
 
 const MAX_RECONNECT_DELAY_MS = 5 * 60_000
+const VERSION_FETCH_TIMEOUT_MS = 10_000
 let reconnectAttempts = 0
+
+const scheduleReconnect = (reason: Record<string, unknown>) => {
+	const delayMs = Math.min(1000 * 2 ** reconnectAttempts, MAX_RECONNECT_DELAY_MS)
+	reconnectAttempts += 1
+	logger.warn({ ...reason, delayMs, reconnectAttempts }, 'connection closed, reconnecting')
+	setTimeout(() => {
+		startSock().catch(err => scheduleReconnect({ err }))
+	}, delayMs)
+}
 
 const startSock: StartSockFunction = async () => {
 	const { state, saveCreds } = await useMultiFileAuthState('baileys_auth_info')
 	// WhatsApp retires old web client revisions and rejects the login with <failure>;
 	// fetching the live revision avoids depending on the bundled default.
-	const { version, isLatest, error } = await fetchLatestWaWebVersion()
+	const { version, isLatest, error } = await fetchLatestWaWebVersion({
+		signal: AbortSignal.timeout(VERSION_FETCH_TIMEOUT_MS)
+	})
 	logger.info({ version, isLatest, err: error }, 'using WA Web version')
 
 	const sock = makeWASocket({
@@ -68,12 +80,9 @@ const startSock: StartSockFunction = async () => {
 				const boom = lastDisconnect?.error as Boom | undefined
 				const statusCode = boom?.output?.statusCode
 				if (statusCode !== DisconnectReason.loggedOut) {
-					const delayMs = Math.min(1000 * 2 ** reconnectAttempts, MAX_RECONNECT_DELAY_MS)
-					reconnectAttempts += 1
-					logger.warn({ statusCode, data: boom?.data, delayMs, reconnectAttempts }, 'connection closed, reconnecting')
-					setTimeout(() => void startSock(), delayMs)
+					scheduleReconnect({ statusCode, data: boom?.data })
 				} else {
-					console.log('Connection closed. You are logged out.')
+					logger.error({ statusCode, data: boom?.data }, 'connection closed: logged out')
 				}
 			}
 
@@ -87,7 +96,7 @@ const startSock: StartSockFunction = async () => {
 	return sock
 }
 
-void startSock()
+startSock().catch(err => scheduleReconnect({ err }))
 app.get('/', async (_req: Request, res: Response) => {
 	console.log('Hello world')
 	res.send('Hello world')
